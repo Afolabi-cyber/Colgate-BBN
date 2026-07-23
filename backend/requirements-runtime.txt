@@ -1,0 +1,33 @@
+# Slim runtime deps for the Colgate Smile App backend.
+# (The original requirements.txt was a full `pip freeze` that included
+# Flask, gunicorn, jax, pytest, git-filter-repo etc. — none of which the
+# running FastAPI app actually imports. It also pinned numpy 2.x which is
+# incompatible with mediapipe 0.10.9. This file keeps only what app.py uses.)
+
+# Install torch/torchvision from the CPU-only index to avoid pulling ~2GB
+# of CUDA wheels. The run.sh/run.bat scripts handle the --index-url flag;
+# if you're installing manually, run:
+#     pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
+#     pip install -r requirements-runtime.txt
+
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+starlette==0.41.3
+pydantic==2.10.4
+jinja2==3.1.5
+python-multipart==0.0.20
+itsdangerous==2.2.0
+python-dotenv==1.0.1
+
+# Core image / ML
+numpy<2                       # mediapipe 0.10.x needs numpy 1.x
+opencv-python==4.10.0.84
+mediapipe==0.10.18
+pillow==11.1.0
+
+# Skin-enhancement (BiSeNet face parsing).
+# These are installed separately by run.sh/run.bat from the PyTorch CPU
+# index URL. Pinned versions shown for reference — if skin enhancement
+# isn't needed, comment these out and the app degrades gracefully.
+# torch==2.5.1+cpu
+# torchvision==0.20.1+cpu

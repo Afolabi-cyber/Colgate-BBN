@@ -1,0 +1,6 @@
+{
+  "lang": "python",
+  "port": 2626,
+  "log_file": "access.log",
+  "script": "main.py"
+}

@@ -1,0 +1,10 @@
+{
+  "lang": "nodejs",
+  "port": 2526,
+  "cwd": "",
+  "log_file": "access.log",
+  "script": "dist",
+  "trigger_type": "once",
+  "restart": "True",
+  "url": "https://appinterface.tolaram.com/colgate-smile-app-frontend/"
+}

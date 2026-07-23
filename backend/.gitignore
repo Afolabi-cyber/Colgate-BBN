@@ -1,0 +1,14 @@
+﻿.env
+env/
+.uploads/
+venv/
+.venv/
+.vscode/
+access.log
+debug_error.log
+__pycache__
+.pytest_cache/
+.claude/
+dist/
+analytics.db
+leads.jsonl
