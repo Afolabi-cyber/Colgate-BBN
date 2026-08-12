@@ -9,6 +9,5 @@ debug_error.log
 __pycache__
 .pytest_cache/
 .claude/
-dist/
 analytics.db
 leads.jsonl
