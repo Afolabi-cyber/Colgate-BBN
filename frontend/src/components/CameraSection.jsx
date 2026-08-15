@@ -14,15 +14,21 @@ export default function CameraSection({
   const R = 17;
   const C = 2 * Math.PI * R;
 
-  // Force the highest quality stream the device can actually deliver
+  // Camera constraints — deliberately modest. A previous version asked
+  // for up to 4K (width ideal 3840, height ideal 2160) with a HARD
+  // MINIMUM of 1280x720 and up to 60fps. Most laptop built-in webcams
+  // can't hit that, and when a driver can't cleanly negotiate an
+  // aggressive min/ideal/max combination like that, "AbortError: Timeout
+  // starting video source" — the browser giving up waiting for the
+  // driver — is a well-documented real-world failure mode. This is
+  // "ideal" preferences only, no hard min/max, so it degrades gracefully
+  // to whatever the actual hardware supports instead of failing outright.
   const videoConstraints = {
-    width: { min: 1280, ideal: 3840, max: 4096 },
-    height: { min: 720, ideal: 2160, max: 2304 },
+    width: { ideal: 1920 },
+    height: { ideal: 1080 },
     aspectRatio: 16 / 9,
-    frameRate: { ideal: 30, max: 60 },
+    frameRate: { ideal: 30 },
     facingMode: { ideal: camera },
-    // Chrome/Android exposes these on some devices; harmless no-op elsewhere
-    advanced: [{ focusMode: "continuous" }],
   };
 
   useEffect(() => {

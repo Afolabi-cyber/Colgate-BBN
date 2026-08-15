@@ -13,12 +13,11 @@ import waves2 from "../assets/images/waves2.png";
 import waves3 from "../assets/images/waves3.png";
 
 // Fun Vibes assets (from Colgate AI Filters spec)
-import eyepatchMascot from "../assets/images/vibes/eyepatch_mascot.png";
 import garland from "../assets/images/vibes/garland.png";
-import helmet from "../assets/images/vibes/helmet.png";
 import charcoalGlasses from "../assets/images/vibes/charcoal_glasses.png";
-import germBlob from "../assets/images/vibes/germ_blob.png";
-import cavityTooth from "../assets/images/vibes/cavity_tooth.png";
+import ninjaMask from "../assets/images/vibes/ninja_mask.png";
+import bossGlasses from "../assets/images/vibes/boss_glasses.png";
+import bossChain from "../assets/images/vibes/boss_chain.png";
 
 export {
   box,
@@ -34,10 +33,9 @@ export {
   waves1,
   waves2,
   waves3,
-  eyepatchMascot,
   garland,
-  helmet,
   charcoalGlasses,
-  germBlob,
-  cavityTooth,
+  ninjaMask,
+  bossGlasses,
+  bossChain,
 };

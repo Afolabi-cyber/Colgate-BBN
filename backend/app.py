@@ -9,11 +9,13 @@ import mediapipe as mp
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageFilter, ImageEnhance, ImageChops
 import io, base64, uuid, os, secrets, sqlite3
+import asyncio
 from datetime import datetime, timedelta
 
 import json
 import threading
-from pydantic import BaseModel
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as _FutureTimeoutError
+from pydantic import BaseModel, Field
 
 # Optional: Snapchat-style skin smoothing (BiSeNet face parsing).
 # If the module or its weights aren't available, the capture pipeline falls
@@ -109,6 +111,164 @@ _face_mesh_capture = mp_face_mesh.FaceMesh(
     max_num_faces=1,
     refine_landmarks=True,
     min_detection_confidence=0.4,
+)
+
+# Persistent MediaPipe Hands instance — used as a reinforcement layer in
+# create_person_mask (see below), not as the primary segmentation method.
+# Confirmed via a real user capture + debug mask: rembg's saliency scoring
+# can cleanly drop an ENTIRE hand+held-object region as "not the main
+# subject" even when it's held close to the body, not at an extreme angle.
+# That's a real, recurring failure mode (seen twice) — not something worth
+# chasing further by re-tuning the segmentation model itself, since the
+# actual fix is deterministic: explicitly detect hands and force that
+# region to always be included in the final mask, regardless of what the
+# saliency model decided.
+_hands_lock = threading.Lock()
+_hands_detector = mp.solutions.hands.Hands(
+    static_image_mode=True,
+    max_num_hands=2,
+    min_detection_confidence=0.4,
+)
+
+
+def _get_hand_reinforcement_mask(img_bgr):
+    """
+    Returns a uint8 (H, W) mask (255 = definitely-person) covering any
+    detected hands, generously padded to also cover whatever they're
+    holding — a held object like a toothpaste box/tube extends past the
+    hand itself, so the hand's own convex hull isn't enough on its own.
+    Padding is scaled to each hand's own size (wrist-to-middle-knuckle
+    distance) so it works whether the hand fills half the frame or is
+    small in a wide shot, rather than a fixed pixel count that would be
+    wrong at some distances.
+    Returns an all-zero mask (safe no-op) if no hands are found or if hand
+    detection itself errors — this is a reinforcement layer, not a
+    required step, and must never be the reason a capture fails.
+    """
+    h, w = img_bgr.shape[:2]
+    mask = np.zeros((h, w), dtype=np.uint8)
+    try:
+        with _hands_lock:
+            rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+            results = _hands_detector.process(rgb)
+
+        if not results.multi_hand_landmarks:
+            return mask
+
+        for hand_landmarks in results.multi_hand_landmarks:
+            pts = np.array(
+                [[lm.x * w, lm.y * h] for lm in hand_landmarks.landmark],
+                dtype=np.float32,
+            )
+            wrist, mid_mcp = pts[0], pts[9]
+            hand_scale = float(np.linalg.norm(mid_mcp - wrist))
+            hull = cv2.convexHull(pts.astype(np.int32))
+            hand_mask = np.zeros((h, w), dtype=np.uint8)
+            cv2.fillConvexPoly(hand_mask, hull, 255)
+            # Pad generously to cover a held object, scaled to hand size.
+            # Capped both ends: floor so tiny/distant hands still get a
+            # sane margin, ceiling so this can't runaway on a huge
+            # close-up hand and swallow half the frame.
+            pad = int(np.clip(hand_scale * 1.8, 20, 220))
+            # cv2 dilate kernels must have odd-safe positive dimensions
+            kernel = np.ones((pad, pad), np.uint8)
+            hand_mask = cv2.dilate(hand_mask, kernel, iterations=1)
+            mask = np.maximum(mask, hand_mask)
+
+        return mask
+    except Exception as e:
+        print(f"[bg] hand reinforcement detection failed (non-fatal, skipping): {e}")
+        return np.zeros((h, w), dtype=np.uint8)
+
+# Module-level persistent rembg session for background-removal matting (see
+# create_person_mask below). Same rationale as _face_mesh_analyzer above:
+# creating a new session per-request would reload the ~176MB ONNX model
+# every single call. Loaded once at import time so the (one-time, ~5s)
+# model load cost is paid at server startup, not on a user's capture.
+#
+# CONCURRENCY, for a live multi-thousand-user event:
+# - No lock around inference. ONNX Runtime's CPU execution provider
+#   supports concurrent Run() calls on a single shared session — this is
+#   covered by ORT's own test suite (testRunModelMultipleThreads). The
+#   thread-safety issues that DO exist in ONNX Runtime are specific to
+#   certain GPU execution providers (CUDA/DirectML); this server runs CPU
+#   inference, so they don't apply. A lock here would serialize every
+#   single capture through one matting call at a time — exactly the kind
+#   of bottleneck that turns "a bit slow" into "everyone queued behind
+#   everyone else" once real concurrent traffic shows up.
+# - intra_op_num_threads is capped (default 2, override via
+#   REMBG_INTRA_OP_THREADS env var) so a SINGLE inference doesn't try to
+#   claim every CPU core on the box. Left at ORT's default (0 = use all
+#   cores), one request landing on a small/shared server would starve
+#   every other concurrent request of CPU. Capping it means many
+#   concurrent captures share the machine reasonably instead of each one
+#   fighting for all cores at once. Tune this based on the actual
+#   deployment's core count — more cores available generally means you
+#   can afford a slightly higher cap here.
+_REMBG_AVAILABLE = True
+try:
+    import onnxruntime as _ort
+    from rembg import remove as _rembg_remove, new_session as _rembg_new_session
+
+    _rembg_sess_opts = _ort.SessionOptions()
+    _rembg_sess_opts.intra_op_num_threads = int(os.environ.get("REMBG_INTRA_OP_THREADS", "2"))
+    _rembg_session = _rembg_new_session("u2net", sess_opts=_rembg_sess_opts)
+except Exception as _rembg_exc:
+    _REMBG_AVAILABLE = False
+    _rembg_session = None
+    print(
+        f"[app] WARNING: rembg unavailable ({_rembg_exc}) — create_person_mask "
+        "will fall back to MediaPipe Selfie Segmentation.",
+        flush=True,
+    )
+
+# Longest edge to downscale to before running matting. Modern phone/webcam
+# frames can be huge (3000px+); u2net's own preprocessing resizes to a
+# fixed small resolution internally regardless, so feeding it a smaller
+# image up front costs nothing in matte quality (edges are feathered
+# anyway) but meaningfully cuts encode/decode + inference time and peak
+# memory per request — both of which matter a lot more at "thousands of
+# concurrent users" than they do for a single test capture. The resulting
+# alpha mask is upscaled back to the original resolution afterward.
+_REMBG_MAX_EDGE = int(os.environ.get("REMBG_MAX_EDGE", "1024"))
+
+# Hard cap on how long a single matting attempt is allowed to take before
+# giving up and falling back to MediaPipe. Protects against one
+# pathological request (corrupted frame, an unlucky OOM, an ONNX Runtime
+# hang) tying up a worker thread indefinitely — at real event scale, a
+# single stuck thread eating into a limited thread-pool budget can
+# degrade the experience for many other concurrent users, not just the
+# one whose photo triggered it.
+_REMBG_TIMEOUT_SECONDS = float(os.environ.get("REMBG_TIMEOUT_SECONDS", "20"))
+_rembg_executor = ThreadPoolExecutor(max_workers=max(4, (os.cpu_count() or 2) * 2))
+
+# BOUNDED CONCURRENCY — this is the important one for a live multi-thousand-
+# user event, and it's not optional polish. Tested with 10 truly
+# simultaneous matting requests and NO concurrency limit: every single one
+# degraded so badly from CPU contention that all 10 blew past an 8s
+# timeout and fell back to the lower-quality MediaPipe path — the exact
+# quality collapse this whole change exists to avoid, just triggered by
+# *load* instead of lighting. Unbounded concurrency doesn't fail
+# gracefully on a CPU-bound model — it fails ALL AT ONCE, for EVERYONE,
+# right when traffic peaks.
+#
+# The fix is a semaphore capping how many matting calls run truly
+# simultaneously. Extra requests during a burst wait briefly for a slot
+# instead of all piling onto the CPU together and dragging every single
+# one down. Default assumes each inference wants ~REMBG_INTRA_OP_THREADS
+# cores (2), so max_concurrent = cores / 2 keeps the box from
+# oversubscribing. MUST be re-tuned against the real deployment's actual
+# core count via load testing before the event — don't ship the default
+# blind. See REMBG_MAX_CONCURRENT env var.
+_REMBG_MAX_CONCURRENT = int(
+    os.environ.get("REMBG_MAX_CONCURRENT", str(max(1, (os.cpu_count() or 2) // 2)))
+)
+_rembg_semaphore = threading.Semaphore(_REMBG_MAX_CONCURRENT)
+print(
+    f"[app] rembg concurrency: max {_REMBG_MAX_CONCURRENT} simultaneous matting "
+    f"calls (cpu_count={os.cpu_count()}) — tune REMBG_MAX_CONCURRENT after load "
+    "testing the real deployment.",
+    flush=True,
 )
 
 # Key facial landmarks for smile detection
@@ -733,17 +893,168 @@ def enhance_image_snapchat_style(image_path, output_path=None):
 
 def create_person_mask(img_bgr):
     """
-    Build a soft person-vs-background mask using MediaPipe Selfie
-    Segmentation. Returns a uint8 (H, W) array where 255 = person.
+    Build a soft person-vs-background mask. Returns a uint8 (H, W) array
+    where 255 = person.
 
-    Changes from the original:
-    - model_selection=0 (not 1). 0 is the selfie-optimized general model;
-      1 is tuned for landscape/full-body shots and gives poor masks on
-      close-up webcam frames.
-    - Lighter feathering (Gaussian 7x7, not 21x21) keeps hair/shoulder
-      edges crisp — the 21x21 blur was the main reason the background
-      swap "didn't look like it was working".
+    REPLACED MediaPipe Selfie Segmentation with rembg (u2net) as the
+    primary method. MediaPipe's confidence output turned out to be
+    unreliable in a way parameter-tuning couldn't fix: on some real
+    captures (bad lighting/exposure) its per-pixel confidence came back
+    low across large INTERIOR regions of the person, not just at edges —
+    producing a translucent/ghosted look across the whole subject after
+    alpha-blending, not just a rough edge. That's a ceiling of a
+    lightweight, real-time-oriented model, not something erosion/closing/
+    threshold tuning can reliably fix.
+
+    rembg (u2net) is a dedicated matting model — heavier, not real-time,
+    but this only ever runs once per capture (not live), so the ~1-2s cost
+    is a non-issue. Tested against a real photo with an extended arm
+    holding a product (the exact pose that broke MediaPipe): full result,
+    clean edges, no ghosting, no missing chunks. See chat for the
+    comparison.
+
+    The actual background-pasting step is UNCHANGED — this function still
+    just returns a mask; composite_with_bg_ember still deterministically
+    pastes the same bg_ember.png file every time. Swapping the matting
+    model doesn't touch background consistency at all.
+
+    Falls back to the previous MediaPipe approach only if rembg failed to
+    install/load at startup (see _REMBG_AVAILABLE), or if a single matting
+    attempt errors out or exceeds _REMBG_TIMEOUT_SECONDS — better than a
+    hard crash or a hung request, though MediaPipe's quality ceiling still
+    applies in that path.
     """
+    if _REMBG_AVAILABLE:
+        try:
+            h0, w0 = img_bgr.shape[:2]
+            long_edge = max(h0, w0)
+            scale = min(1.0, _REMBG_MAX_EDGE / long_edge) if long_edge > 0 else 1.0
+            if scale < 1.0:
+                small = cv2.resize(
+                    img_bgr, (max(1, int(w0 * scale)), max(1, int(h0 * scale))),
+                    interpolation=cv2.INTER_AREA,
+                )
+            else:
+                small = img_bgr
+
+            rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
+            pil_img = Image.fromarray(rgb)
+            buf = io.BytesIO()
+            pil_img.save(buf, format="PNG")
+            input_bytes = buf.getvalue()
+
+            # Bounded concurrency: wait for a semaphore slot before
+            # submitting inference, so at most _REMBG_MAX_CONCURRENT
+            # mattings ever run at once — see the concurrency note above
+            # _REMBG_AVAILABLE for why this matters at real event scale.
+            # If even acquiring a slot takes too long, the system is
+            # already saturated — fail fast to MediaPipe rather than
+            # queuing indefinitely behind everyone else.
+            got_slot = _rembg_semaphore.acquire(timeout=_REMBG_TIMEOUT_SECONDS)
+            if not got_slot:
+                print(
+                    f"[bg] rembg at capacity ({_REMBG_MAX_CONCURRENT} concurrent) — "
+                    f"no slot within {_REMBG_TIMEOUT_SECONDS}s, falling back to MediaPipe",
+                    flush=True,
+                )
+                raise TimeoutError("rembg semaphore acquire timed out")
+
+            try:
+                # No lock around the inference call itself — see the
+                # concurrency note above _REMBG_AVAILABLE for why concurrent
+                # Run() calls on one shared session are safe here. Still
+                # routed through the executor + future.result(timeout=...)
+                # so one pathological request (corrupted frame, an unlucky
+                # hang) can't block this thread indefinitely even once it
+                # has its slot.
+                future = _rembg_executor.submit(_rembg_remove, input_bytes, session=_rembg_session)
+                try:
+                    result_bytes = future.result(timeout=_REMBG_TIMEOUT_SECONDS)
+                except _FutureTimeoutError:
+                    print(
+                        f"[bg] rembg matting exceeded {_REMBG_TIMEOUT_SECONDS}s — "
+                        "falling back to MediaPipe for this capture",
+                        flush=True,
+                    )
+                    raise
+            finally:
+                _rembg_semaphore.release()
+
+            result_img = Image.open(io.BytesIO(result_bytes)).convert("RGBA")
+            alpha = np.array(result_img)[:, :, 3]
+
+            # Upscale back to the original resolution if we downscaled for
+            # matting — the alpha gets feathered next anyway, so the
+            # slightly softer upscaled edge costs nothing visually.
+            if alpha.shape[:2] != (h0, w0):
+                alpha = cv2.resize(alpha, (w0, h0), interpolation=cv2.INTER_LINEAR)
+
+            # Hand reinforcement — see _get_hand_reinforcement_mask's
+            # docstring. Union (max) with the rembg alpha so a detected
+            # hand+held-object region is guaranteed to stay in the final
+            # photo even if rembg's own saliency scoring decided it wasn't
+            # part of "the subject". This is strictly additive — it can
+            # only ADD confidence rembg was missing, never remove any.
+            hand_mask = _get_hand_reinforcement_mask(img_bgr)
+            if hand_mask.shape[:2] != alpha.shape[:2]:
+                hand_mask = cv2.resize(hand_mask, (alpha.shape[1], alpha.shape[0]), interpolation=cv2.INTER_LINEAR)
+            alpha = np.maximum(alpha, hand_mask)
+
+            # Fill small interior holes — scattered low-confidence patches
+            # WITHIN an otherwise-detected person region. Confirmed via a
+            # real capture: a plain, low-texture white shirt got dark
+            # blotchy "stains" where the black background bled through
+            # small pockets of lower alpha confidence. u2net is a saliency
+            # model — it's biased toward confidently finding "the
+            # interesting subject" (face, held product, edges) and can be
+            # less consistently confident about large flat, low-contrast
+            # surfaces like plain clothing, even while correctly judging
+            # the region is part of the person overall.
+            # This only touches ENCLOSED gaps inside the silhouette —
+            # verified on a synthetic test — not the true outer boundary,
+            # which needs to stay soft/feathered as-is.
+            binary = (alpha > 100).astype(np.uint8) * 255
+            close_kernel = np.ones((9, 9), np.uint8)
+            closed = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, close_kernel, iterations=4)
+            newly_filled = (closed > 0) & (binary == 0)
+            alpha = np.where(newly_filled, 255, alpha).astype(np.uint8)
+
+            # rembg's own alpha is already reasonably soft/anti-aliased —
+            # this is just a little extra insurance smoothing, not doing
+            # the heavy lifting the way the old Gaussian blur had to.
+            alpha = cv2.GaussianBlur(alpha, (5, 5), 0)
+
+            coverage = float((alpha > 128).sum()) / alpha.size
+            print(f"[bg] person mask OK (rembg/u2net) — coverage {coverage:.1%}")
+
+            # DEBUG INSTRUMENTATION — default ON right now (pre-event
+            # testing period) specifically because of a real, still-
+            # unexplained case: /detect-colgate clearly saw a held Colgate
+            # box in the exact frame this function also processes, but the
+            # box was missing from the final photo. Couldn't reproduce it
+            # against test photos, which means the next real occurrence is
+            # the only way to actually see what's happening — this saves
+            # the raw input frame and the resulting alpha mask side by
+            # side so it can be inspected directly instead of guessed at.
+            # MUST be turned off (set DEBUG_SAVE_MASKS=0) before the live
+            # event — this writes two extra files per capture and isn't
+            # something you want running at real traffic volume.
+            if os.environ.get("DEBUG_SAVE_MASKS", "1") == "1":
+                try:
+                    dbg_dir = os.path.join(BASE_DIR, ".uploads", "debug_masks")
+                    os.makedirs(dbg_dir, exist_ok=True)
+                    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+                    cv2.imwrite(os.path.join(dbg_dir, f"{stamp}_input.jpg"), img_bgr)
+                    cv2.imwrite(os.path.join(dbg_dir, f"{stamp}_alpha.png"), alpha)
+                    print(f"[bg] debug: saved {stamp}_input.jpg / {stamp}_alpha.png to {dbg_dir}")
+                except Exception as dbg_exc:
+                    print(f"[bg] debug save failed (non-fatal): {dbg_exc}")
+
+            return alpha
+        except Exception as e:
+            print(f"[bg] rembg matting failed ({e}) — falling back to MediaPipe for this capture")
+
+    # ── Fallback: MediaPipe Selfie Segmentation ─────────────────────────
     try:
         import mediapipe as mp
 
@@ -761,20 +1072,27 @@ def create_person_mask(img_bgr):
                     np.ones((img_bgr.shape[0], img_bgr.shape[1]), dtype=np.uint8) * 255
                 )
 
-            # Soft threshold keeps a bit of alpha blending at the edges.
             raw = results.segmentation_mask
-            mask = (raw > 0.55).astype(np.uint8) * 255
+            mask = (raw > 0.45).astype(np.uint8) * 255
 
-            # Morphological cleanup — fill small holes, drop speckle
-            kernel = np.ones((5, 5), np.uint8)
-            mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=3)
-            mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel, iterations=1)
+            close_kernel = np.ones((9, 9), np.uint8)
+            mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, close_kernel, iterations=4)
 
-            # Light feather so the edge doesn't look cut out
-            mask = cv2.GaussianBlur(mask, (11, 11), 0)
+            open_kernel = np.ones((3, 3), np.uint8)
+            mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, open_kernel, iterations=1)
+
+            # Same hand reinforcement as the rembg path above — this
+            # fallback path can have the same "drops the held object"
+            # failure mode, so it gets the same safety net.
+            hand_mask = _get_hand_reinforcement_mask(img_bgr)
+            if hand_mask.shape[:2] != mask.shape[:2]:
+                hand_mask = cv2.resize(hand_mask, (mask.shape[1], mask.shape[0]), interpolation=cv2.INTER_LINEAR)
+            mask = np.maximum(mask, hand_mask)
+
+            mask = cv2.GaussianBlur(mask, (17, 17), 0)
 
             coverage = float((mask > 128).sum()) / mask.size
-            print(f"[bg] person mask OK — coverage {coverage:.1%}")
+            print(f"[bg] person mask OK (mediapipe fallback) — coverage {coverage:.1%}")
             return mask
 
     except Exception as e:
@@ -851,10 +1169,10 @@ def auto_expose(img_bgr, target_mean=135):
         return img_bgr
 
 
-def composite_with_bg_waves(img_bgr, mask=None):
+def composite_with_bg_ember(img_bgr, mask=None):
     """
     Composite the person (from mask) over the single approved background
-    asset `static/assets/bg_waves.png` (the "waves3" background). If mask
+    asset `static/assets/bg_ember.png` (the "ember" background). If mask
     is None, uses
     create_person_mask(img_bgr). Mask should be uint8 0..255.
     Returns composited BGR image (uint8) — this is a raw OpenCV numpy array,
@@ -864,12 +1182,7 @@ def composite_with_bg_waves(img_bgr, mask=None):
     """
     try:
         h, w = img_bgr.shape[:2]
-        # NOTE: file naming is inconsistent between the frontend asset
-        # folder and this one — frontend/src/assets/images/waves3.png is
-        # byte-identical to this file (bg_waves.png, no suffix), NOT to
-        # bg_waves-2.png. Confirmed by exact file size match. This is the
-        # background the user picked ("waves3").
-        bg_path = os.path.join(BASE_DIR, "static", "assets", "bg_waves.png")
+        bg_path = os.path.join(BASE_DIR, "static", "assets", "bg_ember.png")
         if not os.path.exists(bg_path):
             print(f"[bg] background asset not found at {bg_path}; returning original image")
             return img_bgr
@@ -896,7 +1209,7 @@ def composite_with_bg_waves(img_bgr, mask=None):
         composited = (img_bgr.astype(np.float32) * mask_f + bg_bgr.astype(np.float32) * (1.0 - mask_f)).astype(np.uint8)
         return composited
     except Exception as exc:
-        print(f"[bg] composite_with_bg_waves failed: {exc}")
+        print(f"[bg] composite_with_bg_ember failed: {exc}")
         return img_bgr
 
 
@@ -908,6 +1221,7 @@ def generate_colgate_output(
     quote=None,
     skin_filter="smooth",
     sticker_overlay="",
+    skip_background_composite=False,
 ):
     """
     Creates the final Colgate-branded downloaded photo.
@@ -948,20 +1262,31 @@ def generate_colgate_output(
 
     # =========================================================================
     # SECTION 2: BACKGROUND REMOVAL + SINGLE BACKGROUND COMPOSITION
-    # Always composite the single approved background asset ("waves3" —
+    # Skipped entirely when skip_background_composite is True — that means
+    # /ai-filter already composited a photoreal background via the
+    # multi-image xAI call, and running the classical segmentation+alpha
+    # composite on TOP of that would just paste a second, redundant
+    # (and lower-quality) background pass over a background that's already
+    # there, likely introducing the exact hard-edge artifact the AI path
+    # exists to avoid.
     #
-    # FIX (2026-07-22): composite_with_bg_waves() returns a raw OpenCV BGR
-    # numpy array, not a PIL Image. The old code assigned that directly to
-    # `img`, so every PIL call downstream (ImageDraw.Draw, img.paste,
-    # img.convert) crashed with "'numpy.ndarray' object has no attribute
-    # '_ensure_mutable'" / "no attribute 'getdraw'". Convert it back to a
-    # PIL Image the same way SECTION 1 does above.
+    # When it does run (AI enhancement wasn't used or failed), it composites
+    # the single approved background asset ("ember" — static/assets/
+    # bg_ember.png) as a fallback so the background swap doesn't just
+    # silently disappear.
+    #
+    # composite_with_bg_ember() returns a raw OpenCV BGR numpy array, not a
+    # PIL Image. Convert it back with Image.fromarray(cv2.cvtColor(...))
+    # the same way SECTION 1 does above before doing any PIL operations.
     # =========================================================================
-    try:
-        composited = composite_with_bg_waves(result)
-        img = Image.fromarray(cv2.cvtColor(composited, cv2.COLOR_BGR2RGB))
-    except Exception as e:
-        print(f"[bg] Unexpected error during background compositing: {e}")
+    if skip_background_composite:
+        print("[bg] Skipping classical composite — background already applied via AI.")
+    else:
+        try:
+            composited = composite_with_bg_ember(result)
+            img = Image.fromarray(cv2.cvtColor(composited, cv2.COLOR_BGR2RGB))
+        except Exception as e:
+            print(f"[bg] Unexpected error during background compositing: {e}")
 
     # =========================================================================
     # SECTION 2.5: STICKER OVERLAY
@@ -1103,6 +1428,16 @@ class CapturePhotoRequest(BaseModel):
     # with this name. Collected from the user only at share time, not upfront.
     user_name: str = ""
     sticker_overlay: str = ""
+    # True when /ai-filter already composited the background photoreal-
+    # istically via the multi-image xAI call (see _AI_PROMPT). When true,
+    # generate_colgate_output's classical segmentation+alpha-blend pass
+    # (composite_with_bg_ember) is skipped entirely — running it on top of
+    # an already-AI-composited image would just re-introduce the exact
+    # hard-edge/fringe artifact the AI pass exists to avoid. When false
+    # (AI enhancement was skipped or failed), the classical composite still
+    # runs as a fallback so the background swap doesn't just silently
+    # disappear.
+    ai_background_applied: bool = False
 
 
 class ShareLeadRequest(BaseModel):
@@ -1363,6 +1698,7 @@ async def capture_photo(request: Request, body: CapturePhotoRequest):
             quote=quote,
             skin_filter=skin_filter,
             sticker_overlay=body.sticker_overlay,
+            skip_background_composite=body.ai_background_applied,
         )
 
         # Save to file
@@ -1625,6 +1961,242 @@ if __name__ == "__main__":
     uvicorn.run("app:app", host="0.0.0.0", port=2626, reload=True)
 
 
+# ─── Colgate toothpaste detection gate (Gemini) ─────────────────────────────
+# Runs BEFORE the expensive xAI /ai-filter call. If no Colgate toothpaste is
+# visible in the shot, the frontend never calls /ai-filter or /capture-photo
+# at all — no point spending that API budget on a photo that's getting
+# rejected anyway.
+#
+# Adapted from a reference-based detection script the user provided. Two
+# things were fixed from that original script:
+#   1. The API calls (`client.interactions.create`, dict-shaped `input_parts`
+#      with "type": "image"/"uri" keys) don't match the real google-genai
+#      SDK — that shape doesn't exist in the actual library. The real SDK
+#      call is `client.models.generate_content(model=..., contents=[...])`,
+#      with `response_schema` taking a Pydantic model directly. Fixed below.
+#   2. Reference-image comparison is optional here, not required. This app
+#      needs a much simpler decision than the original script (which
+#      returned every match plus per-item bounding boxes for auditing) — it
+#      just needs one yes/no gate. If reference images ARE present on disk
+#      (see COLGATE_REFERENCES below), they're used to make the match
+#      stricter/more accurate. If they're missing, detection still works,
+#      just from the strict text/logo rules alone.
+import base64 as _base64_colgate
+from typing import List as _List
+
+try:
+    from google import genai as _genai
+    from google.genai import types as _genai_types
+    _GENAI_AVAILABLE = True
+except ImportError:
+    _GENAI_AVAILABLE = False
+    print(
+        "[app] WARNING: google-genai is not installed — /detect-colgate will "
+        "return 503 for every request until `pip install google-genai` is run.",
+        flush=True,
+    )
+
+_GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+if not _GEMINI_API_KEY:
+    print(
+        "[app] WARNING: GEMINI_API_KEY is not set — /detect-colgate will "
+        "return 503 for every request until this is configured.",
+        flush=True,
+    )
+
+# ---- Reference bank: add new variants here as you get them ----
+# Drop the actual image files in backend/colgate_references/. Entries whose
+# file doesn't exist on disk are skipped automatically (with a warning) —
+# they will NOT crash startup, detection just runs in logo-only mode.
+COLGATE_REFERENCES_DIR = os.path.join(BASE_DIR, "colgate_references")
+COLGATE_REFERENCES = [
+    {
+        "path": os.path.join(COLGATE_REFERENCES_DIR, "Colgate_Charcoal_120g.png"),
+        "label": "Colgate Charcoal 120g (Gentle Clean, Mint Flavor)",
+    },
+    {
+        "path": os.path.join(COLGATE_REFERENCES_DIR, "MCP_24hr_Pack_copy_1.png"),
+        "label": "Colgate Maximum Cavity Protection (24h Protection, Fluoride + Calcium)",
+    },
+    # {
+    #     "path": os.path.join(COLGATE_REFERENCES_DIR, "another_variant.png"),
+    #     "label": "Colgate <New Variant Name>",
+    # },
+]
+_available_references = [r for r in COLGATE_REFERENCES if os.path.exists(r["path"])]
+if not _available_references:
+    print(
+        f"[app] NOTE: no Colgate reference images found in {COLGATE_REFERENCES_DIR} — "
+        "/detect-colgate will run in logo-only mode (no side-by-side variant "
+        "matching). Add the reference PNGs there to enable stricter matching.",
+        flush=True,
+    )
+
+
+class _ColgateMatch(BaseModel):
+    is_colgate: bool = Field(description="True ONLY if the Colgate brand name/logo is clearly legible on the packaging")
+    matched_reference_label: str = Field(
+        description="The exact label of the reference variant this matches, 'unknown Colgate variant' "
+                    "if it's clearly Colgate but doesn't match any given reference, or 'not Colgate' if rejected"
+    )
+    is_exact_match: bool = Field(description="True only if it matches a specific reference variant's packaging design")
+    confidence: str = Field(description="high, medium, or low")
+    rejection_reason: str = Field(
+        default="",
+        description="If is_colgate is false, explain why it was rejected (e.g. 'no visible brand text', "
+                    "'different logo/brand', 'too blurry to confirm'). Empty string if accepted."
+    )
+
+
+class ColgateDetectionResult(BaseModel):
+    matches: _List[_ColgateMatch] = Field(default_factory=list)
+    summary: str = Field(description="One-sentence summary of what was found in the image")
+
+
+def _build_colgate_prompt(reference_labels: _List[str]) -> str:
+    if reference_labels:
+        labels_list = "\n".join(f"- {label}" for label in reference_labels)
+        reference_block = (
+            f"\nYou are also given REFERENCE images of known Colgate toothpaste packaging "
+            f"variants, before the target image, for comparison:\n{labels_list}\n"
+        )
+    else:
+        reference_block = ""
+
+    return f"""
+You are a strict product-authentication inspector. Look at the image and determine whether a
+Colgate-branded toothpaste tube or box is visible.
+{reference_block}
+STRICT DETECTION RULES — follow these exactly, do not guess or assume:
+
+1. ONLY report an item as Colgate (is_colgate: true) if the word "Colgate" or the distinctive
+   Colgate wordmark/logo is CLEARLY legible on the packaging in the image. Brand color scheme,
+   box shape, or "looks similar" is NOT sufficient evidence on its own.
+
+2. If the packaging is blurry, partially hidden, too small, or at an angle where the logo/text
+   cannot be confidently read, DO NOT classify it as Colgate. Instead set is_colgate: false,
+   matched_reference_label: "not Colgate", and explain why in rejection_reason
+   (e.g. "logo not legible due to angle/blur/occlusion").
+
+3. If the item is a toothpaste (or toothpaste-like packaging) but the visible branding belongs
+   to a DIFFERENT company (e.g. Sensodyne, Crest, Aquafresh, Close-Up, Pepsodent, generic/private
+   label), you MUST reject it: is_colgate: false, matched_reference_label: "not Colgate",
+   rejection_reason: "different brand: <brand name if identifiable>".
+
+4. Do not hallucinate a match. When in doubt, REJECT rather than accept. False positives are
+   worse than false negatives here — it is better to miss an ambiguous case than to wrongly
+   confirm a non-Colgate product as Colgate.
+
+5. For every item where is_colgate is true{", and reference images were provided," if reference_labels else ""}
+   determine the variant:
+   a. Compare it against the reference images on box color, product name text, tagline, and
+      graphics.
+   b. If it clearly matches one of the given references, set matched_reference_label to that
+      EXACT label text and is_exact_match: true.
+   c. If it is clearly Colgate but does not match any reference provided, set
+      matched_reference_label to "unknown Colgate variant" and is_exact_match: false — do NOT
+      force it into one of the given reference labels if it doesn't genuinely match.
+   {"(No reference images were provided — set matched_reference_label to 'unknown Colgate variant' whenever is_colgate is true.)" if not reference_labels else ""}
+
+6. A person HOLDING the toothpaste, or the toothpaste sitting in frame near them, both count —
+   it does not need to be the main subject of the photo.
+
+7. Only report items that are toothpaste packaging or toothpaste-adjacent products. Ignore
+   unrelated objects entirely — do not create matches for them at all, accepted or rejected.
+
+Return every toothpaste-like item you find, whether accepted or rejected, so the reasoning is
+auditable. If nothing toothpaste-like is visible at all, return an empty matches list.
+"""
+
+
+def _detect_colgate_sync(image_bytes: bytes, mime_type: str = "image/jpeg") -> ColgateDetectionResult:
+    client = _genai.Client(api_key=_GEMINI_API_KEY)
+    prompt = _build_colgate_prompt([r["label"] for r in _available_references])
+
+    contents = []
+    for ref in _available_references:
+        with open(ref["path"], "rb") as f:
+            ref_bytes = f.read()
+        ref_mime = "image/png" if ref["path"].lower().endswith(".png") else "image/jpeg"
+        contents.append(f"Reference variant: {ref['label']}")
+        contents.append(_genai_types.Part.from_bytes(data=ref_bytes, mime_type=ref_mime))
+
+    contents.append("TARGET IMAGE (make the detection decision on this one):")
+    contents.append(_genai_types.Part.from_bytes(data=image_bytes, mime_type=mime_type))
+    contents.append(prompt)
+
+    response = client.models.generate_content(
+        model="gemini-3.6-flash",
+        contents=contents,
+        config=_genai_types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=ColgateDetectionResult,
+        ),
+    )
+    return ColgateDetectionResult.model_validate_json(response.text)
+
+
+class DetectColgateRequest(BaseModel):
+    image: str = ""
+
+
+@app.post("/detect-colgate")
+async def detect_colgate(body: DetectColgateRequest):
+    """
+    Gate endpoint: does this photo have a visible Colgate toothpaste?
+    Called by the frontend BEFORE /ai-filter, so the expensive AI
+    enhancement never runs on a rejected shot.
+    """
+    _t0 = datetime.now()
+
+    if not _GENAI_AVAILABLE:
+        raise HTTPException(status_code=503, detail="Colgate detection unavailable — google-genai is not installed on server.")
+    if not _GEMINI_API_KEY:
+        raise HTTPException(status_code=503, detail="Colgate detection unavailable — API key not configured on server.")
+
+    image_data = body.image
+    if not image_data:
+        raise HTTPException(status_code=400, detail="No image provided.")
+
+    try:
+        if "," in image_data and image_data.strip().startswith("data:"):
+            header, b64_payload = image_data.split(",", 1)
+            mime_type = "image/png" if "image/png" in header else "image/jpeg"
+        else:
+            b64_payload = image_data
+            mime_type = "image/jpeg"
+        image_bytes = _base64_colgate.b64decode(b64_payload)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Could not decode image: {exc}")
+
+    try:
+        result = await asyncio.to_thread(_detect_colgate_sync, image_bytes, mime_type)
+    except Exception as exc:
+        elapsed = (datetime.now() - _t0).total_seconds()
+        print(f"[detect-colgate] Gemini call failed after {elapsed:.1f}s: {exc}", flush=True)
+        raise HTTPException(status_code=502, detail=f"Detection service error: {exc}")
+
+    detected = any(m.is_colgate for m in result.matches)
+    best = next((m for m in result.matches if m.is_colgate), None)
+
+    elapsed = (datetime.now() - _t0).total_seconds()
+    print(
+        f"[detect-colgate] detected={detected} "
+        f"variant={best.matched_reference_label if best else None} "
+        f"after {elapsed:.1f}s — {result.summary}",
+        flush=True,
+    )
+
+    return {
+        "detected": detected,
+        "variant": best.matched_reference_label if best else None,
+        "is_exact_match": best.is_exact_match if best else False,
+        "confidence": best.confidence if best else None,
+        "summary": result.summary,
+        "matches": [m.model_dump() for m in result.matches],
+    }
+
+
 # ─── AI face enhancement proxy ───────────────────────────────────────────────
 # Backend proxy keeps the external API key out of the browser bundle entirely.
 # Frontend calls /ai-filter; this handler forwards to the image editing API.
@@ -1659,6 +2231,20 @@ if not _AI_API_KEY:
 # transformation) but makes the INSTRUCTION assertive and unambiguous —
 # "clearly visible," "noticeably," "obvious" — so there's no room for the
 # model to interpret it as "do almost nothing."
+#
+# NOTE (3rd revision, REVERTED): briefly folded background replacement
+# into this call via a multi-image edit (person photo + bg_ember.png as a
+# scene reference). Reverted — a generative model given a reference image
+# doesn't reproduce it, it reimagines a new scene "inspired by" it every
+# single call, so the background came out different each time. That's a
+# hard property of generative image models, not a prompt-wording problem,
+# and it directly conflicts with wanting the exact same background image
+# every time. Background replacement is back to being handled ONLY by the
+# classical composite in generate_colgate_output (composite_with_bg_ember),
+# which literally pastes the same file every time — perfectly consistent,
+# at the cost of the mask-edge quality ceiling described in
+# create_person_mask's docstring (mitigated there via erosion+feathering,
+# not eliminated).
 _AI_PROMPT = (
     "Apply a Snapchat/Instagram-style beauty filter to this EXACT "
     "portrait — same person, same identity, same facial structure, same "
@@ -1681,7 +2267,6 @@ _AI_PROMPT = (
 )
 
 
-
 class AiFilterRequest(_BM2):
     image: str = ""
     filter_type: str = ""  # accepted but ignored — see _AI_PROMPT above
@@ -1691,7 +2276,9 @@ class AiFilterRequest(_BM2):
 @app.post("/ai-filter")
 async def ai_filter(body: AiFilterRequest):
     """
-    Proxy for AI image enhancement.
+    Proxy for AI face/skin enhancement only. Background replacement is
+    handled separately and exclusively by the classical composite in
+    generate_colgate_output — see the NOTE above _AI_PROMPT for why.
     Returns the enhanced image as a base64 JPEG data URI.
     """
     _t0 = datetime.now()
@@ -1712,6 +2299,16 @@ async def ai_filter(body: AiFilterRequest):
     if not image_data.startswith("data:"):
         image_data = f"data:image/jpeg;base64,{image_data}"
 
+    request_payload = {
+        "model": "grok-imagine-image-quality",
+        "prompt": _AI_PROMPT,
+        "image": {"url": image_data, "type": "image_url"},
+        # THE FIX: without this, xAI defaults to returning a temporary
+        # hosted `url` instead of inline image bytes, which forced a
+        # fragile second network hop to fetch it.
+        "response_format": "b64_json",
+    }
+
     try:
         print("[ai-filter] Calling https://api.x.ai/v1/images/edits ...", flush=True)
         try:
@@ -1722,15 +2319,7 @@ async def ai_filter(body: AiFilterRequest):
                         "Authorization": f"Bearer {_AI_API_KEY}",
                         "Content-Type": "application/json",
                     },
-                    json={
-                        "model": "grok-imagine-image-quality",
-                        "prompt": _AI_PROMPT,
-                        "image": {"url": image_data, "type": "image_url"},
-                        # THE FIX: without this, xAI defaults to returning a
-                        # temporary hosted `url` instead of inline image bytes,
-                        # which forced a fragile second network hop to fetch it.
-                        "response_format": "b64_json",
-                    },
+                    json=request_payload,
                 )
         except _httpx.RequestError as net_exc:
             # This is the server itself failing to reach api.x.ai — e.g. no

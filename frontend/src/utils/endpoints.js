@@ -20,13 +20,14 @@ export const greet = async () => {
   return response.data;
 };
 
-export const capturePhoto = async (dataUrl, selectedFilter, selectedBackground, userName = "", stickerOverlay = "") => {
+export const capturePhoto = async (dataUrl, selectedFilter, selectedBackground, userName = "", stickerOverlay = "", aiBackgroundApplied = false) => {
   const response = await axiosInstance.post("/capture-photo", {
     image: dataUrl,
     filter: selectedFilter,
     background: selectedBackground,
     user_name: userName,
     sticker_overlay: stickerOverlay,
+    ai_background_applied: aiBackgroundApplied,
   });
   return response.data;
 };
@@ -45,6 +46,13 @@ export const applyAiFilter = async (imageDataUri, filterType, stickerOverlay = "
     image: imageDataUri,
     filter_type: filterType,
     sticker_overlay: stickerOverlay,
+  });
+  return response.data;
+};
+
+export const detectColgate = async (imageDataUri) => {
+  const response = await axiosInstance.post("/detect-colgate", {
+    image: imageDataUri,
   });
   return response.data;
 };

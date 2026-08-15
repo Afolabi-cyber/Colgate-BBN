@@ -7,8 +7,8 @@ import PreviewModal from "./components/PreviewModal";
 import ShareModal from "./components/ShareModal";
 import ShutterSection from "./components/ShutterSection";
 import { API_BASE_URL } from "./utils/axios";
-import { analyzeFrame, applyAiFilter, capturePhoto, greet, shareLead } from "./utils/endpoints";
-import { eyepatchMascot, garland, helmet, charcoalGlasses, germBlob, cavityTooth } from "./utils/images";
+import { analyzeFrame, applyAiFilter, capturePhoto, detectColgate, greet, shareLead } from "./utils/endpoints";
+import { garland, charcoalGlasses, ninjaMask, bossGlasses, bossChain } from "./utils/images";
 
 const filterStyles = {
   none: "none",
@@ -66,23 +66,6 @@ function faceRegions(lm, ct, mirror) {
   return { leftEye, rightEye, mouthL, mouthR, mouthTop, mouthBot, philtrum, noseBridge, chin, foreheadTop, browY, eyeDist, mouthW, mouthH, faceH, headAngle, mouthAngle };
 }
 
-// Beauty Baddie — small tooth-mascot sticker placed below the eye to act like an eye patch
-// Move the patch in toward the eye and up from the cheekbone to sit under the eye bag area.
-function drawBeautyBaddie(ctx, imgs, lm, ct, mirror) {
-  const img = imgs.eyepatchMascot; if (!img.complete || !img.naturalWidth) return;
-  const { leftEye, eyeDist, headAngle } = faceRegions(lm, ct, mirror);
-  const t = performance.now() / 450;
-  const bob = Math.sin(t) * eyeDist * 0.02;
-  const w = eyeDist * 0.85, h = w * (img.naturalHeight / img.naturalWidth);
-  ctx.save();
-  ctx.translate(leftEye.x - eyeDist * 0.18, leftEye.y + eyeDist * 0.28 + bob);
-  ctx.rotate(headAngle);
-  ctx.drawImage(img, -w / 2, -h / 2, w, h);
-  ctx.restore();
-  const twinkle = 0.6 + 0.4 * Math.sin(t * 1.6);
-  drawStarShape(ctx, leftEye.x + eyeDist * 0.12, leftEye.y + eyeDist * 0.35 + bob * 0.4, eyeDist * 0.08 * twinkle, headAngle);
-}
-
 // Garland Slay — floral/ginger garland worn across the forehead/hairline
 function drawGarlandSlay(ctx, imgs, lm, ct, mirror) {
   const img = imgs.garland; if (!img.complete || !img.naturalWidth) return;
@@ -93,77 +76,6 @@ function drawGarlandSlay(ctx, imgs, lm, ct, mirror) {
   const topY = foreheadTop.y + (browY - foreheadTop.y) * 0.92;
   ctx.save(); ctx.translate(cx, topY - gh * 0.2); ctx.rotate(headAngle);
   ctx.drawImage(img, -gw / 2, -gh / 2, gw, gh); ctx.restore();
-}
-
-const GERM_TINTS = { 0: "#ff6fa8", 2: "#e0472f" };
-function drawGerm(ctx, imgs, x, y, type, size, rotation, alpha) {
-  const isBlob = type !== 1;
-  const img = isBlob ? imgs.germBlob : imgs.cavityTooth;
-  if (!img.complete || !img.naturalWidth) return;
-  const w = size, h = w * (img.naturalHeight / img.naturalWidth);
-  ctx.save();
-  ctx.globalAlpha = alpha;
-  ctx.translate(x, y);
-  ctx.rotate(rotation);
-  ctx.drawImage(img, -w / 2, -h / 2, w, h);
-  const tint = GERM_TINTS[type];
-  if (tint) {
-    ctx.globalCompositeOperation = "source-atop";
-    ctx.globalAlpha = alpha * 0.65;
-    ctx.fillStyle = tint;
-    ctx.fillRect(-w / 2, -h / 2, w, h);
-  }
-  ctx.restore();
-}
-
-const GERM_SPOTS = [
-  { dx: -1.1, dy: -0.35, type: 0, delay: 0 }, { dx: 1.05, dy: -0.2, type: 1, delay: 60 },
-  { dx: -0.8, dy: 0.15, type: 2, delay: 120 }, { dx: 0.85, dy: 0.35, type: 0, delay: 40 },
-  { dx: 0.05, dy: -0.6, type: 1, delay: 100 }, { dx: -0.5, dy: -0.55, type: 2, delay: 160 },
-  { dx: 0.55, dy: -0.55, type: 0, delay: 20 }, { dx: -1.25, dy: 0.05, type: 1, delay: 140 },
-  { dx: 1.3, dy: 0.05, type: 2, delay: 80 }, { dx: -0.3, dy: 0.55, type: 0, delay: 180 },
-  { dx: 0.35, dy: 0.6, type: 1, delay: 10 }, { dx: -0.95, dy: 0.65, type: 2, delay: 130 },
-  { dx: 0.95, dy: 0.7, type: 0, delay: 90 }, { dx: 0, dy: 0.85, type: 1, delay: 50 },
-  { dx: -0.15, dy: -0.85, type: 2, delay: 170 }, { dx: 1.4, dy: -0.55, type: 0, delay: 30 },
-  { dx: -1.4, dy: -0.6, type: 1, delay: 150 }, { dx: 0.2, dy: 0.2, type: 2, delay: 70 },
-];
-
-function drawTwentyFourLocked(ctx, imgs, lm, ct, mirror, shakeState) {
-  const { leftEye, rightEye, foreheadTop, mouthTop, mouthBot, faceH, headAngle } = faceRegions(lm, ct, mirror);
-  const cx = (leftEye.x + rightEye.x) / 2;
-  const img = imgs.helmet;
-  if (img.complete && img.naturalWidth) {
-    const hw = faceH * 1.10, hh = hw * (img.naturalHeight / img.naturalWidth);
-    ctx.save(); ctx.translate(cx, foreheadTop.y - hh * 0.30); ctx.rotate(headAngle);
-    ctx.drawImage(img, -hw / 2, -hh / 2, hw, hh); ctx.restore();
-  }
-
-  const visible = !shakeState || shakeState.visible;
-  if (!visible) return;
-  const falling = !!shakeState?.falling;
-  const now = performance.now();
-  const elapsedBase = falling ? now - shakeState.fallStart : 0;
-
-  GERM_SPOTS.forEach((s, i) => {
-    const mouthCx = (mouthTop.x + mouthBot.x) / 2;
-    const mouthCy = (mouthTop.y + mouthBot.y) / 2;
-    const bx0 = mouthCx + s.dx * faceH * 0.35;
-    const by0 = mouthCy + s.dy * faceH * 0.35;
-    const bob = Math.sin(now / 300 + i * 1.3) * faceH * 0.02;
-
-    let bx = bx0, by = by0 + bob, alpha = 1, rot = 0;
-    if (falling) {
-      const elapsed = Math.max(0, elapsedBase - s.delay);
-      const progress = Math.min(1, elapsed / 900);
-      by = by0 + progress * progress * faceH * 2.2;
-      bx = bx0 + Math.sin(i * 2.1) * progress * faceH * 0.45;
-      rot = progress * 2.2 * (i % 2 ? 1 : -1);
-      alpha = elapsed <= 0 ? 1 : 1 - progress;
-      if (alpha <= 0) return;
-    }
-
-    drawGerm(ctx, imgs, bx, by, s.type, faceH * 0.15, rot, alpha);
-  });
 }
 
 function drawMintLeaf(ctx, x, y, size, rotation) {
@@ -195,47 +107,103 @@ function drawCharcoalSavage(ctx, imgs, lm, ct, mirror) {
   const img = imgs.charcoalGlasses; if (!img.complete || !img.naturalWidth) return;
   const { leftEye, rightEye, eyeDist, headAngle } = faceRegions(lm, ct, mirror);
   const cx = (leftEye.x + rightEye.x) / 2, cy = (leftEye.y + rightEye.y) / 2;
-  const gw = eyeDist * 3.1, gh = gw * (img.naturalHeight / img.naturalWidth);
+  const gw = eyeDist * 2.1, gh = gw * (img.naturalHeight / img.naturalWidth);
   ctx.save(); ctx.translate(cx, cy); ctx.rotate(headAngle);
   ctx.drawImage(img, -gw / 2, -gh / 2, gw, gh);
-  drawMintLeaf(ctx, gw * 0.42, -gh * 0.1, eyeDist * 0.55, -0.3);
   ctx.restore();
 }
 
-function drawStarShape(ctx, x, y, r, rotation = 0) {
-  ctx.save(); ctx.translate(x, y); ctx.rotate(rotation);
-  ctx.beginPath();
-  ctx.moveTo(0, -r); ctx.quadraticCurveTo(r * 0.15, -r * 0.15, r, 0);
-  ctx.quadraticCurveTo(r * 0.15, r * 0.15, 0, r);
-  ctx.quadraticCurveTo(-r * 0.15, r * 0.15, -r, 0);
-  ctx.quadraticCurveTo(-r * 0.15, -r * 0.15, 0, -r);
-  ctx.closePath();
-  ctx.fillStyle = "#ffffff"; ctx.shadowColor = "rgba(255,255,255,0.85)"; ctx.shadowBlur = r * 0.6;
-  ctx.fill(); ctx.restore();
+// Protected Ninja — eye mask whose two eye-holes are genuinely transparent
+// in the source PNG (confirmed: cutting through to real background, not just
+// white). Positioned using the mask's actual hole-center coordinates (found
+// once, offline, by locating the transparent regions enclosed inside the
+// mask silhouette) rather than naive image-center placement, so the two
+// holes land on the wearer's actual pupils instead of just "centered on the
+// face" and hoping the proportions line up.
+//   Source PNG: 537 x 151
+//   Left hole center:  (126.8, 80.2)
+//   Right hole center: (339.2, 84.7)
+function drawProtectedNinja(ctx, imgs, lm, ct, mirror) {
+  const img = imgs.ninjaMask; if (!img.complete || !img.naturalWidth) return;
+  const { leftEye, rightEye, eyeDist, headAngle } = faceRegions(lm, ct, mirror);
+
+  const NATIVE_W = 537, NATIVE_H = 151;
+  const HOLE_L = { x: 126.8, y: 80.2 };
+  const HOLE_R = { x: 339.2, y: 84.7 };
+  const holeDistPx = Math.hypot(HOLE_R.x - HOLE_L.x, HOLE_R.y - HOLE_L.y);
+  const holeMid = { x: (HOLE_L.x + HOLE_R.x) / 2, y: (HOLE_L.y + HOLE_R.y) / 2 };
+
+  // Scale so the image's own hole-to-hole distance matches the wearer's
+  // actual pupil distance (with a small allowance since eyes should sit
+  // just inside the holes, not edge-to-edge).
+  const scale = (eyeDist * 1.08) / holeDistPx;
+  const gw = NATIVE_W * scale, gh = NATIVE_H * scale;
+
+  // Account for the mask's own slight hole-tilt in addition to the head's
+  // rotation, and for the hole midpoint not being the image's own center.
+  const holeTiltRad = Math.atan2(HOLE_R.y - HOLE_L.y, HOLE_R.x - HOLE_L.x);
+
+  const cx = (leftEye.x + rightEye.x) / 2, cy = (leftEye.y + rightEye.y) / 2;
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate(headAngle - holeTiltRad);
+  ctx.drawImage(img, -holeMid.x * scale, -holeMid.y * scale, gw, gh);
+  ctx.restore();
 }
 
-function drawSparkleDrip(ctx, imgs, lm, ct, mirror) {
-  const { leftEye, rightEye, foreheadTop, faceH, headAngle } = faceRegions(lm, ct, mirror);
-  const cx = (leftEye.x + rightEye.x) / 2;
-  const t = performance.now() / 500;
-  const spots = [
-    { dx: -1.1, dy: -0.5, s: 0.9 }, { dx: 1.05, dy: -0.4, s: 0.7 }, { dx: -0.8, dy: 0.9, s: 0.6 },
-    { dx: 0.9, dy: 0.85, s: 0.8 }, { dx: 0, dy: -0.85, s: 0.65 }, { dx: -0.3, dy: 1.1, s: 0.5 }, { dx: 0.35, dy: 1.05, s: 0.55 },
-  ];
-  ctx.save(); ctx.translate(cx, foreheadTop.y); ctx.rotate(headAngle);
-  spots.forEach((s, i) => {
-    const twinkle = 0.6 + 0.4 * Math.sin(t + i * 1.3);
-    drawStarShape(ctx, s.dx * faceH * 0.6, s.dy * faceH * 0.6, faceH * 0.05 * s.s * twinkle, t * 0.3 + i);
-  });
-  ctx.restore();
+// Fresh Boss — bejeweled rectangular sunglasses + a "BOSS" cuban-link chain
+// hanging below the chin. There's no shoulder/torso landmark data available
+// (face mesh only), so the chain's position and width are estimated
+// proportionally from face size (faceH/eyeDist) rather than true body
+// tracking — good enough for a selfie-framed shot, but it's the one part of
+// this sticker that's a deliberate approximation rather than a precise fit.
+function drawFreshBoss(ctx, imgs, lm, ct, mirror) {
+  const glasses = imgs.bossGlasses, chain = imgs.bossChain;
+  const { leftEye, rightEye, chin, eyeDist, faceH, headAngle } = faceRegions(lm, ct, mirror);
+  const cx = (leftEye.x + rightEye.x) / 2, cy = (leftEye.y + rightEye.y) / 2;
+
+  // Glasses — same centered-on-eyes approach as Dark Drip.
+  if (glasses.complete && glasses.naturalWidth) {
+    const gw = eyeDist * 2.3, gh = gw * (glasses.naturalHeight / glasses.naturalWidth);
+    ctx.save(); ctx.translate(cx, cy); ctx.rotate(headAngle);
+    ctx.drawImage(glasses, -gw / 2, -gh / 2, gw, gh);
+    ctx.restore();
+  }
+
+  // Chain — clipped to a jawline curve (traced from real face landmarks)
+  // before drawing, so the upper corners of the chain graphic tuck behind
+  // the jaw/neck sides instead of floating flat on top of the shirt collar.
+  // That's what actually reads as "wrapped around the neck" rather than
+  // "pasted on top of the photo" — the pendant and main drape stay fully
+  // visible since they sit below the chin/jaw, only the parts that would
+  // stray above the jawline get hidden.
+  if (chain.complete && chain.naturalWidth) {
+    const jawIdx = [454, 397, 378, 377, 152, 148, 176, 149, 172, 234];
+    const jawPts = jawIdx.map((i) => lmPx(lm, i, ct, mirror));
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(jawPts[0].x, jawPts[0].y);
+    for (let i = 1; i < jawPts.length; i++) ctx.lineTo(jawPts[i].x, jawPts[i].y);
+    const bottomY = Math.max(jawPts[0].y, jawPts[jawPts.length - 1].y) + faceH * 6;
+    ctx.lineTo(jawPts[jawPts.length - 1].x, bottomY);
+    ctx.lineTo(jawPts[0].x, bottomY);
+    ctx.closePath();
+    ctx.clip();
+
+    const cw = faceH * 0.65, ch = cw * (chain.naturalHeight / chain.naturalWidth);
+    const neckY = chin.y + faceH * 0.08;
+    ctx.translate(chin.x, neckY); ctx.rotate(headAngle);
+    ctx.drawImage(chain, -cw / 2, 0, cw, ch);
+    ctx.restore();
+  }
 }
 
 const DRAWERS = {
-  beautybaddie: drawBeautyBaddie,
   garlandslay: drawGarlandSlay,
-  twentyfourlocked: drawTwentyFourLocked,
   charcoalsavage: drawCharcoalSavage,
-  sparkledrip: drawSparkleDrip,
+  protectedninja: drawProtectedNinja,
+  freshboss: drawFreshBoss,
 };
 
 // Must match the backend's SMILE_THRESHOLD (app.py) so the button unlocks
@@ -287,9 +255,8 @@ function CameraApp() {
   const canvasRef = useRef(null);
   const [activeFilter, setActiveFilter] = useState("none");
   const [activeSticker, setActiveSticker] = useState("none");
-  const shakeStateRef = useRef({ visible: true, falling: false, fallStart: 0 });
-  const shakeHistoryRef = useRef([]);
   const [canCapture, setCanCapture] = useState(false);
+  const [colgateChecking, setColgateChecking] = useState(false);
   const [progress, setProgress] = useState(0);
   const [guideText, setGuideText] = useState("");
   const [chosenBackground, setChosenBackground] = useState("none");
@@ -310,6 +277,7 @@ function CameraApp() {
 
   const [preview, setPreview] = useState(null);
   const [aiLoading, setAiLoading] = useState(false);
+  const [aiLoadingLabel, setAiLoadingLabel] = useState("Enhancing your smile…");
   const [aiApplied, setAiApplied] = useState(false);
   const [aiError, setAiError] = useState(null);
   const [shareOpen, setShareOpen] = useState(false);
@@ -345,78 +313,23 @@ function CameraApp() {
   useEffect(() => { canCaptureRef.current = canCapture; }, [canCapture]);
 
   const imgs = useRef({
-    eyepatchMascot: new Image(), garland: new Image(), helmet: new Image(),
-    charcoalGlasses: new Image(), germBlob: new Image(), cavityTooth: new Image(),
+    garland: new Image(), charcoalGlasses: new Image(),
+    ninjaMask: new Image(), bossGlasses: new Image(), bossChain: new Image(),
   });
   useEffect(() => {
-    imgs.current.eyepatchMascot.src = eyepatchMascot;
     imgs.current.garland.src = garland;
-    imgs.current.helmet.src = helmet;
     imgs.current.charcoalGlasses.src = charcoalGlasses;
-    imgs.current.germBlob.src = germBlob;
-    imgs.current.cavityTooth.src = cavityTooth;
+    imgs.current.ninjaMask.src = ninjaMask;
+    imgs.current.bossGlasses.src = bossGlasses;
+    imgs.current.bossChain.src = bossChain;
   }, []);
 
-  useEffect(() => {
-    const img = new Image();
-    // No crossOrigin here on purpose: this image is only ever drawn onto
-    // overlayCanvasRef with drawImage() for the live preview — we never
-    // call getImageData()/toDataURL() on that canvas, so there's no
-    // "tainted canvas" concern. Requiring crossOrigin="anonymous" was a
-    // silent single point of failure: if the frontend/backend origins and
-    // the backend's CORS allow-list ever mismatched even slightly, this
-    // image would fail to load with zero visible error and the live
-    // background would just never appear.
-    // NOTE: frontend/src/assets/images/waves3.png is byte-identical to the
-    // backend's bg_waves.png (no suffix) — confirmed by exact file size
-    // match. That's the background asset, despite the confusing naming.
-    img.src = `${API_BASE_URL}/static/assets/bg_waves.png`;
-    img.onload = () => { backgroundAssetRef.current = img; };
-    img.onerror = (err) => {
-      console.error("Failed to load background asset (bg_waves.png):", err);
-      backgroundAssetRef.current = null;
-    };
-  }, []);
-
-  useEffect(() => {
-    if (activeSticker === "twentyfourlocked") {
-      shakeStateRef.current = { visible: true, falling: false, fallStart: 0 };
-      shakeHistoryRef.current = [];
-    }
-  }, [activeSticker]);
-
-  const updateShakeState = useCallback((lm, ct, mirror) => {
-    const state = shakeStateRef.current;
-    if (!state.visible || state.falling) {
-      if (state.falling && performance.now() - state.fallStart > 1300) {
-        state.visible = false;
-        state.falling = false;
-      }
-      return;
-    }
-    const { leftEye, rightEye, eyeDist } = faceRegions(lm, ct, mirror);
-    const cx = (leftEye.x + rightEye.x) / 2;
-    const now = performance.now();
-    const hist = shakeHistoryRef.current;
-    hist.push({ t: now, cx });
-    while (hist.length && now - hist[0].t > 900) hist.shift();
-    if (hist.length < 4) return;
-    let reversals = 0, lastDir = 0, maxDelta = 0;
-    for (let i = 1; i < hist.length; i++) {
-      const d = hist[i].cx - hist[i - 1].cx;
-      const dir = d > 1 ? 1 : d < -1 ? -1 : 0;
-      if (dir !== 0) {
-        if (lastDir !== 0 && dir !== lastDir) reversals++;
-        lastDir = dir;
-      }
-      maxDelta = Math.max(maxDelta, Math.abs(hist[i].cx - hist[0].cx));
-    }
-    const amplitude = maxDelta / Math.max(1, eyeDist);
-    if (reversals >= 2 && amplitude > 0.06) {
-      state.falling = true;
-      state.fallStart = now;
-    }
-  }, []);
+  // Real-time background replacement is intentionally disabled: the live
+  // camera view should show the person's actual/normal background, not a
+  // composited one. backgroundAssetRef.current is left null on purpose —
+  // the draw loop below falls back to drawing the plain video whenever
+  // it's null. The background swap now only happens server-side, once, on
+  // the final generated photo (see backend/app.py composite_with_bg_ember).
 
   useEffect(() => {
     let animId;
@@ -702,8 +615,7 @@ function CameraApp() {
         }
 
         if (lm && sticker && DRAWERS[sticker]) {
-          if (sticker === "twentyfourlocked") updateShakeState(lm, ct, mirror);
-          DRAWERS[sticker](ctx, imgs.current, lm, ct, mirror, shakeStateRef.current);
+          DRAWERS[sticker](ctx, imgs.current, lm, ct, mirror);
         }
         const now = performance.now();
         if (now - lastScoreUpdate > 33) {
@@ -772,7 +684,7 @@ function CameraApp() {
     const stickerKey = stickerRef.current?.toLowerCase();
     if (landmarksRef.current && stickerKey && DRAWERS[stickerKey]) {
       const ct = { w: vw, h: vh, ox: -cropX, oy: 0 };
-      DRAWERS[stickerKey](sctx, imgs.current, landmarksRef.current, ct, mirror, shakeStateRef.current);
+      DRAWERS[stickerKey](sctx, imgs.current, landmarksRef.current, ct, mirror);
     }
     // composite sticker onto main canvas
     ctx.drawImage(stickerCanvas, 0, 0);
@@ -786,16 +698,63 @@ function CameraApp() {
     setAiApplied(false);
     setAiError(null);
     setAiLoading(true);
-    // show preview modal in loading state while AI enhancement runs
-    setPreview({ photoId: null, quote: null, smileScore: 0, localUrl: null, stickerOverlay: null });
+    setColgateChecking(true);
+    setAiLoadingLabel("Checking for your Colgate toothpaste…");
+    // show preview modal in loading/processing state immediately — Colgate
+    // detection and AI enhancement both happen "inside" this same
+    // processing screen, one after the other, not before it.
+    setPreview({ photoId: null, quote: null, smileScore: 0, localUrl: null, stickerOverlay: null, rejected: false, rejectedMessage: "" });
     try {
+      // ── Colgate toothpaste detection gate ────────────────────────────
+      // Checked first, while the preview is showing its processing state.
+      // Only proceed to the (expensive) AI enhancement call if a Colgate
+      // toothpaste was actually detected in the shot. FAIL CLOSED: any
+      // failure to positively confirm detection — genuinely not found, OR
+      // the check itself erroring (missing GEMINI_API_KEY, google-genai
+      // not installed, network issue, anything) — blocks the capture. This
+      // is deliberate: the previous version failed OPEN on errors, which
+      // is exactly what let a non-Colgate photo through silently.
+      let colgateOk = false;
+      let colgateMsg = "Hold your Colgate toothpaste up so it's clearly visible, then try again.";
+      try {
+        const detection = await detectColgate(mergedDataUrl);
+        colgateOk = !!detection?.detected;
+      } catch (err) {
+        console.error("[colgate-detect] check failed — blocking capture:", err?.response?.data?.detail || err?.message || err);
+        colgateOk = false;
+        colgateMsg = "Couldn't verify your Colgate toothpaste — please try again.";
+      } finally {
+        setColgateChecking(false);
+      }
+
+      if (!colgateOk) {
+        setAiLoading(false);
+        // Keep the preview mounted and switch it into an explicit
+        // rejection screen (icon + message + "Try Again" button) instead
+        // of a quick guideText banner behind the camera — that was easy to
+        // miss, especially since Gemini calls can take 10+ seconds and a
+        // fading 2.8s message right after isn't enough to register why the
+        // capture didn't go through. resetToCamera() only runs once the
+        // user actually taps "Try Again".
+        setPreview(prev => prev ? { ...prev, rejected: true, rejectedMessage: colgateMsg } : prev);
+        return;
+      }
+
+      setAiLoadingLabel("Enhancing your smile…");
       let finalImage = mergedDataUrl;
+      let aiBackgroundApplied = false;
       try {
         const aiResult = await applyAiFilter(mergedDataUrl, "", "");
         if (aiResult?.success && aiResult.image) {
           finalImage = aiResult.image;
           lastDataUrlRef.current = finalImage;
           setAiApplied(true);
+          // True only when /ai-filter actually composited the background
+          // itself (the multi-image xAI call succeeded with the bg_ember
+          // reference). If false, /capture-photo still runs its classical
+          // segmentation composite as a fallback so the background swap
+          // doesn't just silently disappear.
+          aiBackgroundApplied = !!aiResult.background_applied;
         }
       } catch (err) {
         const reason = err?.response?.data?.detail || err?.message || "Unknown error";
@@ -804,7 +763,7 @@ function CameraApp() {
       }
 
       // send the final (AI-enhanced or merged) image to backend
-      const res = await capturePhoto(finalImage, filterRef.current, bgRef.current, "", "");
+      const res = await capturePhoto(finalImage, filterRef.current, bgRef.current, "", "", aiBackgroundApplied);
       if (res?.success) {
         setPreview(prev => prev ? { ...prev, photoId: res.photo_id, quote: res.quote, smileScore: res.smile_score, localUrl: finalImage } : null);
       } else {
@@ -817,7 +776,7 @@ function CameraApp() {
     } finally {
       setAiLoading(false);
     }
-  }, [stopAnalyzeLoop, stopCameraStream]);
+  }, [stopAnalyzeLoop, stopCameraStream, startAnalyzeLoop]);
 
   const handleApplyAiFilter = useCallback(async (filterType, providedStickerOverlay = null) => {
     const dataUrl = lastDataUrlRef.current;
@@ -830,7 +789,7 @@ function CameraApp() {
       const result = await applyAiFilter(dataUrl, filterType, stickerToSend);
       if (result?.success && result?.image) {
         lastDataUrlRef.current = result.image;
-        const res = await capturePhoto(result.image, filterRef.current, bgRef.current, "", stickerToSend);
+        const res = await capturePhoto(result.image, filterRef.current, bgRef.current, "", stickerToSend, !!result.background_applied);
         if (res?.success) {
           setPreview(prev => prev ? { ...prev, photoId: res.photo_id, quote: res.quote, smileScore: res.smile_score } : null);
         }
@@ -1013,7 +972,6 @@ function CameraApp() {
 
         <div style={{ position: "absolute", left: 0, right: 0, bottom: 0, zIndex: 25 }}>
           <LensTray
-            activeFilter={activeFilter} setActiveFilter={setActiveFilter}
             activeSticker={activeSticker} setActiveSticker={setActiveSticker}
             camera={camera} setCamera={setCamera}
             capture={capture} canCapture={canCapture}
@@ -1034,6 +992,9 @@ function CameraApp() {
             aiLoading={aiLoading}
             aiApplied={aiApplied}
             aiError={aiError}
+            loadingLabel={aiLoadingLabel}
+            rejected={preview.rejected}
+            rejectedMessage={preview.rejectedMessage}
           />
         )}
 

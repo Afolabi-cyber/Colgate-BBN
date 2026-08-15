@@ -1,0 +1,1 @@
+{"model": "grok-imagine-image-quality", "prompt": "test enhancement", "image": {"url": "https://upload.wikimedia.org/wikipedia/commons/thumb/e/e9/Official_portrait_of_Barack_Obama.jpg/440px-Official_portrait_of_Barack_Obama.jpg", "type": "image_url"}, "response_format": "b64_json"}

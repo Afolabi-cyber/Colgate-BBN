@@ -12,6 +12,9 @@ export default function PreviewModal({
   aiLoading = false,
   aiApplied = false,
   aiError = null,
+  loadingLabel = "Enhancing your smile…",
+  rejected = false,
+  rejectedMessage = "",
 }) {
   // photoUrl is the REAL final photo — background swap, quote, and score
   // badge are all applied server-side. localUrl is just the raw
@@ -57,6 +60,30 @@ export default function PreviewModal({
 
   const activeFilter = null;
 
+  if (rejected) {
+    return (
+      <div className="absolute inset-0 z-40 bg-black flex flex-col items-center justify-center overflow-hidden animate-fade-in select-none px-6">
+        <div className="flex flex-col items-center gap-4 text-center max-w-xs">
+          <div className="w-16 h-16 rounded-full bg-rose-950/60 border border-rose-400/30 flex items-center justify-center text-3xl">
+            🦷
+          </div>
+          <span className="text-white font-extrabold text-lg leading-snug">
+            Colgate toothpaste not detected
+          </span>
+          <span className="text-white/60 text-sm leading-snug">
+            {rejectedMessage || "Hold your Colgate toothpaste up so it's clearly visible, then try again."}
+          </span>
+          <button
+            onClick={onRetake}
+            className="mt-2 w-full h-12 rounded-xl bg-white text-black font-extrabold text-sm shadow-xl flex items-center justify-center hover:shadow-2xl active:scale-95 transition cursor-pointer"
+          >
+            Try Again
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="absolute inset-0 z-40 bg-black flex flex-col justify-between overflow-hidden animate-fade-in select-none">
       {/* Header Bar */}
@@ -96,7 +123,7 @@ export default function PreviewModal({
               ))}
             </div>
             <span className="text-white/50 text-xs font-medium">
-              {aiLoading ? "Enhancing your photo…" : "Preparing photo…"}
+              {aiLoading ? loadingLabel : "Preparing photo…"}
             </span>
           </div>
         )}
@@ -147,7 +174,7 @@ export default function PreviewModal({
                 <div className="absolute inset-0 rounded-full border-2 border-transparent border-t-purple-400 border-r-purple-400 animate-spin" />
                 <div className="absolute inset-0 flex items-center justify-center text-xl">🪄</div>
               </div>
-              <span className="text-white font-bold text-sm">Enhancing your smile…</span>
+              <span className="text-white font-bold text-sm">{loadingLabel}</span>
             </div>
           </div>
         )}

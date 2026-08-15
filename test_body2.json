@@ -1,0 +1,1 @@
+{"prompt":"test enhancement","model":"grok-imagine-image-quality","response_format":"b64_json","image":{"url":"data:image/jpeg;base64,","type":"image_url"}}
